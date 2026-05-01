@@ -1,0 +1,129 @@
+name: Build image
+
+# Builds and publishes the image to GHCR. Triggers on:
+#   - push to main when the Dockerfile or this workflow changes
+#   - manual dispatch (handy for emergency CVE rebuilds, or to rebuild
+#     against a different pgvector tag without editing the Dockerfile)
+#
+# No PR-trigger on purpose: this workflow publishes to a registry, and
+# building on PR commits would push to GHCR before merge and pollute the
+# tag namespace.
+#
+# No scheduled trigger: base-image security updates require a manual
+# dispatch or a deliberate Dockerfile bump. Rebuild against a known-good
+# upstream rather than auto-pulling whatever Fly happens to ship.
+on:
+  push:
+    branches: [main]
+    paths:
+      # Whitelist what actually changes the image: the Dockerfile and the
+      # workflow itself. README/docs edits don't trigger rebuilds. Add new
+      # patterns here when real build inputs land (entrypoint shim, init
+      # SQL, etc.).
+      - "Dockerfile"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+    inputs:
+      pgvector_version:
+        description: "pgvector tag (e.g. v0.8.2)"
+        required: false
+
+permissions:
+  contents: read
+  packages: write # required for ghcr.io push via GITHUB_TOKEN
+
+jobs:
+  build-and-push:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    # Don't cancel an in-progress publish — leaving a half-pushed manifest
+    # in GHCR is worse than running two builds back-to-back.
+    concurrency:
+      group: build-image
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve pgvector version
+        id: pgv
+        # Default MUST stay in sync with the Dockerfile ARG default — see
+        # the "Verify default matches Dockerfile" step below for the
+        # fail-closed guard.
+        run: |
+          if [ -n "${{ inputs.pgvector_version }}" ]; then
+            echo "version=${{ inputs.pgvector_version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=v0.8.2" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify default matches Dockerfile
+        # Fail closed if the workflow's default and the Dockerfile ARG
+        # default drift. This step only runs on push (no manual override);
+        # workflow_dispatch with an explicit input intentionally bypasses
+        # the check so an emergency rebuild can pin a different version.
+        if: ${{ inputs.pgvector_version == '' || inputs.pgvector_version == null }}
+        run: |
+          DOCKERFILE_DEFAULT=$(grep -E '^ARG PGVECTOR_VERSION=' Dockerfile | head -1 | cut -d= -f2)
+          WORKFLOW_DEFAULT="${{ steps.pgv.outputs.version }}"
+          if [ "$DOCKERFILE_DEFAULT" != "$WORKFLOW_DEFAULT" ]; then
+            echo "::error::pgvector version drift: Dockerfile=$DOCKERFILE_DEFAULT workflow=$WORKFLOW_DEFAULT"
+            exit 1
+          fi
+          echo "pgvector default in sync: $WORKFLOW_DEFAULT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: tags
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/postgres-tsdb-pgvector"
+          SHA_SHORT=$(echo "${{ github.sha }}" | cut -c1-7)
+          PGV="${{ steps.pgv.outputs.version }}"
+          {
+            echo "image=${IMAGE}"
+            echo "tag_latest=${IMAGE}:latest"
+            echo "tag_versioned=${IMAGE}:pg18-pgvector-${PGV}-${SHA_SHORT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          # Fly Postgres machines run on amd64; multi-arch would double CI
+          # time and storage for zero benefit.
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.tags.outputs.tag_latest }}
+            ${{ steps.tags.outputs.tag_versioned }}
+          build-args: |
+            PGVECTOR_VERSION=${{ steps.pgv.outputs.version }}
+          # GitHub Actions Cache backend for buildx layers. Cache hits the
+          # apt-install + pgvector clone+compile layer when only metadata
+          # changes. Saves ~3-5 min per rebuild.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # provenance=false skips SBOM attestation that GHCR doesn't
+          # currently surface usefully. Re-enable later if/when adopting
+          # cosign signing for supply-chain hardening.
+          provenance: false
+
+      - name: Surface image refs
+        run: |
+          {
+            echo "### Pushed images"
+            echo ""
+            echo "- \`${{ steps.tags.outputs.tag_latest }}\`"
+            echo "- \`${{ steps.tags.outputs.tag_versioned }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
